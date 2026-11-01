@@ -1,7 +1,7 @@
 #!/bin/bash
 
-if pgrep -f bible_reader; then
-    pkill -f bible_reader
+if pgrep -f bible-reader.py; then
+    pkill -f bible-reader.py
 else
-    /usr/bin/python3 /home/andrew/bible-reader/bible-reader.py /home/andrew/bible-reader/bible/
+    /home/andrew/bible-reader/bible-reader.py
 fi
