@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Bible-Reader
+Exec=/home/andrew/bible-reader/start-stop.sh
+Comment=Bible-Reader
+Terminal=false
+Type=Application
+Name[en_US]=Bible-Reader
+Icon=/home/andrew/.local/share/icons/bible.png
+StartupNotify=true
+StartupWMClass=bible-reader.py
