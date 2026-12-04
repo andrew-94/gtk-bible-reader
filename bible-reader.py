@@ -17,13 +17,19 @@ Without a path it uses the first of these that exists:
     ~/bible
 
 Ctrl + scroll wheel over the text changes the text size.
+The sun/moon switch in the title bar slides between light and dark mode.
+Double-click a word, then right-click it, to search Google (in Firefox) for
+"meaning of word <word> in <Book Chapter:Verse>".
 The last chapter, scroll position, text size and window size are remembered
 in ~/.config/bible-reader/state.json.
 """
 import json
+import math
 import os
 import re
+import subprocess
 import sys
+import urllib.parse
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -38,19 +44,168 @@ DEFAULT_DIRS = [
 FONT_FAMILY = "Serif"
 DEFAULT_FONT_SIZE = 13
 MIN_FONT_SIZE, MAX_FONT_SIZE = 8, 40
+HEADING_SCALES = [1.8, 1.5, 1.3, 1.15, 1.05, 1.0]   # text size of h1 ... h6
+HEADING_GAP = 12             # px between a heading and a heading right under it
 SIDEBAR_WIDTH = 155
 STATE_FILE = os.path.join(GLib.get_user_config_dir(), "bible-reader", "state.json")
-TEXT_COLOR = "#93a1a1"
-BACKGROUND_COLOR = "#002b36"
-#TEXT_COLOR = "#586e75"
-#BACKGROUND_COLOR = "#fdf6e3"
+BROWSER = "firefox"          # used for the right-click "Look up" search
+TITLEBAR_HEIGHT = 32         # px; raise or lower to match your other windows
+THEMES = {
+    "light": {"TEXT_COLOR": "#586e75", "BACKGROUND_COLOR": "#fdf6e3"},
+    "dark":  {"TEXT_COLOR": "#93a1a1", "BACKGROUND_COLOR": "#002b36"},
+}
+SWITCH_TRACK_COLOR = "#a3a3a3"     # the empty half of the light/dark switch
+SWITCH_IDLE_ICON = "#666666"       # icon on the empty half
 
-CSS = f"""
+
+def theme_css(name):
+    t = THEMES[name]
+    return f"""
 #reader, #reader text {{
-    background-color: {BACKGROUND_COLOR};
-    color: {TEXT_COLOR};
+    background-color: {t["BACKGROUND_COLOR"]};
+    color: {t["TEXT_COLOR"]};
 }}
+{COMPACT_TITLEBAR_CSS}
 """.encode()
+
+
+# Keep the title bar as thin as a normal window title bar
+COMPACT_TITLEBAR_CSS = f"""
+headerbar.compact {{
+    min-height: {TITLEBAR_HEIGHT}px;
+    padding-top: 0;
+    padding-bottom: 0;
+}}
+headerbar.compact .title {{
+    font-weight: normal;
+}}
+headerbar.compact button.titlebutton {{
+    min-height: 0;
+    min-width: 0;
+    padding: 3px;
+    margin-top: 0;
+    margin-bottom: 0;
+}}
+"""
+
+
+def hex_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def mix(a, b, p):
+    return tuple(x + (y - x) * p for x, y in zip(a, b))
+
+
+class ThemeSwitch(Gtk.DrawingArea):
+    """Sliding two-half switch: sun (light) on the left, moon (dark) on the right."""
+
+    WIDTH, HEIGHT, PAD = 46, 20, 2
+    DURATION = 0.18                     # seconds for the knob to slide
+
+    def __init__(self, dark, on_change):
+        super().__init__()
+        self.dark = dark
+        self.pos = 1.0 if dark else 0.0     # 0 = knob on sun side, 1 = moon side
+        self.on_change = on_change
+        self._anim = None
+        self.set_size_request(self.WIDTH, self.HEIGHT)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK |
+                        Gdk.EventMask.ENTER_NOTIFY_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("button-press-event", self.on_click)
+        self.connect("realize", lambda w: w.get_window().set_cursor(
+            Gdk.Cursor.new_from_name(w.get_display(), "pointer")))
+        self.update_tooltip()
+
+    def update_tooltip(self):
+        self.set_tooltip_text("Switch to light mode" if self.dark else "Switch to dark mode")
+
+    def on_click(self, widget, event):
+        if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        self.dark = not self.dark
+        self.update_tooltip()
+        start, target = self.pos, (1.0 if self.dark else 0.0)
+        t0 = None
+
+        def tick(widget, clock):
+            nonlocal t0
+            now = clock.get_frame_time() / 1e6
+            if t0 is None:
+                t0 = now
+            k = min(1.0, (now - t0) / self.DURATION)
+            k = 1 - (1 - k) ** 3                    # ease-out
+            self.pos = start + (target - start) * k
+            self.queue_draw()
+            if k >= 1.0:
+                self._anim = None
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        if self._anim:
+            self.remove_tick_callback(self._anim)
+        self._anim = self.add_tick_callback(tick)
+        self.on_change(self.dark)
+        return True
+
+    @staticmethod
+    def rounded(cr, x, y, w, h, r):
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    def on_draw(self, widget, cr):
+        W, H, P = self.WIDTH, self.HEIGHT, self.PAD
+        light, dark = THEMES["light"], THEMES["dark"]
+        p = self.pos
+
+        # track
+        cr.set_source_rgb(*hex_rgb(SWITCH_TRACK_COLOR))
+        self.rounded(cr, 0, 0, W, H, H / 2)
+        cr.fill()
+
+        # knob: covers one half, colored like the mode it sits on
+        kw, kh = W / 2 - P, H - 2 * P
+        kx = P + (W / 2 - P) * p
+        cr.set_source_rgb(*mix(hex_rgb(light["BACKGROUND_COLOR"]),
+                               hex_rgb(dark["BACKGROUND_COLOR"]), p))
+        self.rounded(cr, kx, P, kw, kh, kh / 2)
+        cr.fill()
+
+        idle = hex_rgb(SWITCH_IDLE_ICON)
+        cy = H / 2
+        s = H / 28                              # icons were designed at 28 px tall
+
+        # sun (left half)
+        cx = W / 4 + P / 2
+        cr.set_source_rgb(*mix(hex_rgb(light["TEXT_COLOR"]), idle, p))
+        cr.arc(cx, cy, 3.6 * s, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_line_width(1.5 * s)
+        cr.set_line_cap(1)                      # round line caps
+        for i in range(8):
+            a = i * math.pi / 4
+            cr.move_to(cx + 5.6 * s * math.cos(a), cy + 5.6 * s * math.sin(a))
+            cr.line_to(cx + 7.6 * s * math.cos(a), cy + 7.6 * s * math.sin(a))
+        cr.stroke()
+
+        # moon (right half): a circle with an offset circle cut out
+        cx = 3 * W / 4 - P / 2
+        cr.push_group()
+        cr.set_source_rgb(*mix(idle, hex_rgb(dark["TEXT_COLOR"]), p))
+        cr.arc(cx, cy, 6.5 * s, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_operator(0)                      # clear: cut the moon shape
+        cr.arc(cx + 3.6 * s, cy - 2.6 * s, 5.4 * s, 0, 2 * math.pi)
+        cr.fill()
+        cr.pop_group_to_source()
+        cr.paint()
+        return True
 
 
 def leading_number(name):
@@ -114,6 +269,7 @@ class BibleReader(Gtk.Window):
         state = load_state()
         self.font_size = clamp_font(state.get("font_size", DEFAULT_FONT_SIZE))
         self.current_file = None
+        self.current_ref = ""
         self._scroll_acc = 0.0      # accumulates smooth (touchpad) scroll deltas
         self._save_id = None
         self._zoom_anchor = None
@@ -130,12 +286,27 @@ class BibleReader(Gtk.Window):
         self.connect("delete-event", self.on_close)
         self.connect("destroy", Gtk.main_quit)
 
-        # Force white background / black text on the reader regardless of theme
-        provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
+        # Reader colors (light/dark), applied regardless of the system theme
+        self.theme = state.get("theme") if state.get("theme") in THEMES else "light"
+        self.css_provider = Gtk.CssProvider()
+        self.css_provider.load_from_data(theme_css(self.theme))
         Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), provider,
+            Gdk.Screen.get_default(), self.css_provider,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        # Title bar with the light/dark switch built in (like browser tabs)
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)       # keeps minimize/maximize/close
+        # use the theme's thin title-bar style, not the tall toolbar style
+        header.get_style_context().add_class("default-decoration")
+        header.get_style_context().add_class("compact")
+        header.set_has_subtitle(False)           # don't reserve a 2nd line of height
+        header.set_title("Bible")
+        self.theme_switch = ThemeSwitch(self.theme == "dark", self.on_theme_changed)
+        self.theme_switch.set_valign(Gtk.Align.CENTER)
+        header.pack_start(self.theme_switch)
+        self.set_titlebar(header)
+        self.header = header
 
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         paned.set_position(SIDEBAR_WIDTH)
@@ -175,10 +346,18 @@ class BibleReader(Gtk.Window):
         self.view.add_events(Gdk.EventMask.SCROLL_MASK |
                              Gdk.EventMask.SMOOTH_SCROLL_MASK)
         self.view.connect("scroll-event", self.on_scroll)
+        self.view.connect("populate-popup", self.on_populate_popup)
 
         self.buf = self.view.get_buffer()
-        self.buf.create_tag("heading", weight=Pango.Weight.BOLD,
-                            scale=1.6, pixels_below_lines=18)
+        # one tag per markdown heading level: h1 (#) ... h6 (######)
+        for level, scale in enumerate(HEADING_SCALES, start=1):
+            self.buf.create_tag(f"h{level}", weight=Pango.Weight.BOLD, scale=scale,
+                                pixels_above_lines=0 if level == 1 else 12,
+                                pixels_below_lines=18 if level <= 2 else 10)
+        # used when one heading sits directly under another (created after the
+        # h-tags so they take priority over the h-tags' spacing)
+        self.buf.create_tag("tight_below", pixels_below_lines=HEADING_GAP)
+        self.buf.create_tag("tight_above", pixels_above_lines=0)
         self.vnum_tag = self.buf.create_tag("vnum", weight=Pango.Weight.BOLD,
                                             scale=0.75)
         self.buf.create_tag("verse", pixels_below_lines=8)
@@ -244,21 +423,34 @@ class BibleReader(Gtk.Window):
         except OSError as e:
             text = f"# Could not open file\n\n{e}"
         self.current_file = file_path
+        self.current_ref = f"{book} {self.store[it][0].split()[-1]}"   # e.g. "John 3"
         self.render(text)
-        self.set_title(f"{book} {self.store[it][0].split()[-1]} — Bible")
+        self.set_title(f"{self.current_ref} — Bible")    # GTK copies this into the title bar
 
     def render(self, text):
         buf = self.buf
         buf.set_text("")
+        prev_heading = None             # start offset of the line just added, if a heading
         for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
             end = buf.get_end_iter
-            m = re.match(r"^#{1,6}\s+(.*)", line)
+            m = re.match(r"^(#{1,6})\s+(.*)", line)
             if m:
-                buf.insert_with_tags_by_name(end(), m.group(1) + "\n", "heading")
+                level = len(m.group(1))             # number of #'s = heading level
+                start = buf.get_char_count()
+                tags = [f"h{level}"]
+                if prev_heading is not None:
+                    # heading right under a heading: close up the gap between them
+                    buf.apply_tag_by_name("tight_below",
+                                          buf.get_iter_at_offset(prev_heading),
+                                          buf.get_iter_at_offset(start))
+                    tags.append("tight_above")
+                buf.insert_with_tags_by_name(end(), m.group(2) + "\n", *tags)
+                prev_heading = start
                 continue
+            prev_heading = None
             m = re.match(r"^(\d+)\.\s+(.*)", line)
             if m:
                 buf.insert_with_tags_by_name(end(), m.group(1) + "  ", "verse", "vnum")
@@ -266,6 +458,56 @@ class BibleReader(Gtk.Window):
             else:
                 buf.insert_with_tags_by_name(end(), line + "\n", "verse")
         buf.place_cursor(buf.get_start_iter())
+
+    # ---------- light / dark mode ----------
+
+    def on_theme_changed(self, dark):
+        self.theme = "dark" if dark else "light"
+        self.css_provider.load_from_data(theme_css(self.theme))
+        self.queue_save()
+
+    # ---------- right-click "look up meaning" ----------
+
+    def verse_at(self, it):
+        """Verse number of the line containing iter `it`, or None (e.g. heading)."""
+        start = it.copy()
+        start.set_line_offset(0)
+        end = start.copy()
+        end.forward_to_line_end()
+        m = re.match(r"^(\d+)\s", self.buf.get_text(start, end, False))
+        return m.group(1) if m else None
+
+    def on_populate_popup(self, view, popup):
+        if not isinstance(popup, Gtk.Menu):
+            return
+        bounds = self.buf.get_selection_bounds()
+        if not bounds:
+            return
+        start, end = bounds
+        word = " ".join(self.buf.get_text(start, end, False).split())
+        word = word.strip(".,;:!?\"'()[]—–-‘’“”")
+        if not word or len(word) > 60:
+            return
+        ref = self.current_ref
+        verse = self.verse_at(start)
+        if verse:
+            ref = f"{ref}:{verse}"                 # e.g. "John 3:16"
+        query = f"meaning of word {word} in {ref}"
+
+        item = Gtk.MenuItem(label=f'Look up "{word}" in {ref}')
+        item.connect("activate", lambda _i: self.search_web(query))
+        popup.prepend(Gtk.SeparatorMenuItem())
+        popup.prepend(item)
+        popup.show_all()
+
+    def search_web(self, query):
+        url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(query)
+        try:
+            subprocess.Popen([BROWSER, url], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            # Firefox not found: fall back to the default browser
+            Gtk.show_uri_on_window(self, url, Gdk.CURRENT_TIME)
 
     def top_offset(self):
         """Character offset of the text at the top of the reader pane."""
@@ -345,6 +587,7 @@ class BibleReader(Gtk.Window):
                 "chapter": os.path.relpath(self.current_file, self.root),
                 "offset": self.top_offset(),
                 "font_size": self.font_size,
+                "theme": self.theme,
                 "window": [w, h],
                 "maximized": self.is_maximized(),
             })
